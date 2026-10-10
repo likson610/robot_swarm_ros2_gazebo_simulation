@@ -25,12 +25,14 @@ def generate_launch_description():
         value=[str(Path(robot_description_dir).parent.resolve())],
     )
 
+    world_file = os.path.join(robot_description_dir, "worlds", "empty_sensors.sdf")
+
     gazebo = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([
             os.path.join(get_package_share_directory("ros_gz_sim"), "launch"),
             "/gz_sim.launch.py",
         ]),
-        launch_arguments=[("gz_args", [" -v 4", " -r", " empty.sdf"])],
+        launch_arguments=[("gz_args", [" -v 4", " -r ", world_file])],
     )
 
     robots = [
@@ -47,6 +49,7 @@ def generate_launch_description():
         bridge_args += [
             f"/model/{n}/cmd_vel@geometry_msgs/msg/Twist]gz.msgs.Twist",
             f"/model/{n}/odometry@nav_msgs/msg/Odometry[gz.msgs.Odometry",
+            f"/{n}/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan",
         ]
         bridge_remaps += [
             (f"/model/{n}/cmd_vel", f"/{n}/cmd_vel"),

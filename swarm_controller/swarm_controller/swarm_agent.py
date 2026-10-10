@@ -4,11 +4,12 @@ import time
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
 
 from geometry_msgs.msg import Twist, PoseStamped, Point
 from std_msgs.msg import String
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
 
 LATCHED_QOS = QoSProfile(
     depth=1,
@@ -20,14 +21,28 @@ LATCHED_QOS = QoSProfile(
 class SwarmAgentNode(Node):
     MAX_SPEED = 0.4        
     MAX_OMEGA = 2.0        
-    K_YAW = 2.0            
+    K_YAW = 2.0           
     F_DEADZONE = 0.05      
+
+    ROBOT_RADIUS = 0.10        
+
+    F_ATT_MAX = 1.0           
+
+  
+    LIDAR_MOUNT_X = 0.0        
+    OBS_INFLUENCE = 0.5        
+    K_OBS = 0.03               
+    F_OBS_MAX = 3.0           
+    KNOWN_ROBOT_MARGIN = 0.10  
+    SCAN_TIMEOUT = 0.5         
 
     def __init__(self):
         super().__init__('swarm_agent')
 
         self.declare_parameter('robot_id', 1)
         self.robot_id = self.get_parameter('robot_id').value
+        self.declare_parameter('debug_forces', False)
+        self.debug_forces = self.get_parameter('debug_forces').value
 
         self.current_state = "STOP"
         self.get_logger().info(f"Agent roju #{self.robot_id} uruchomiony i gotowy!")
@@ -38,14 +53,18 @@ class SwarmAgentNode(Node):
         self.global_target_x = 0.0
         self.global_target_y = 0.0
 
+        self.obstacles = []
+        self.obstacles_stamp = None
+
         self.create_subscription(String, '/swarm_command', self.command_callback, LATCHED_QOS)
         self.create_subscription(Point, '/swarm_target', self.target_callback, LATCHED_QOS)
         self.create_subscription(Odometry, 'odom', self.odom_callback, 10)
+        self.create_subscription(LaserScan, 'scan', self.scan_callback, qos_profile_sensor_data)
         self.cmd_pub = self.create_publisher(Twist, 'cmd_vel', 10)
 
         self.heartbeat_pub = self.create_publisher(PoseStamped, '/swarm_heartbeat', 10)
         self.create_subscription(PoseStamped, '/swarm_heartbeat', self.heartbeat_callback, 10)
-        self.hb_timer = self.create_timer(0.5, self.heartbeat_loop)
+        self.hb_timer = self.create_timer(0.1, self.heartbeat_loop)   
 
         self.timer = self.create_timer(0.05, self.control_loop)
         self.watchdog_timer = self.create_timer(1.0, self.watchdog_loop)
@@ -114,7 +133,7 @@ class SwarmAgentNode(Node):
 
         k_a = 1.0   
         k_r = 0.8   
-        s_d = 0.4   
+        s_d = 0.4  
 
         if self.current_state == "STOP":
             pass  
@@ -146,29 +165,114 @@ class SwarmAgentNode(Node):
                                               k_att=k_a, k_rep=k_r, safe_dist=s_d)
 
         elif self.current_state == "ROZPROSZENIE":
+            # brak celu: tylko odpychanie od sąsiadów (k_att = 0)
             twist = self.calculate_apf_forces(0.0, 0.0,
                                               k_att=0.0, k_rep=2.0, safe_dist=3.0)
 
         self.cmd_pub.publish(twist)
 
+    def scan_callback(self, msg):
+        """Zamienia skan na punkty przeszkód w układzie świata, z pominięciem znanych robotów."""
+        if self.my_pose is None:
+            return
+
+        yaw = self.get_yaw_from_quaternion(self.my_pose.orientation)
+        sx = self.my_pose.position.x + self.LIDAR_MOUNT_X * math.cos(yaw)
+        sy = self.my_pose.position.y + self.LIDAR_MOUNT_X * math.sin(yaw)
+
+        # dalej niż zasięg wpływu nie ma sensu liczyć
+        max_r = min(msg.range_max, self.OBS_INFLUENCE + self.ROBOT_RADIUS + 0.5)
+
+        points = []
+        for i, r in enumerate(msg.ranges):
+            if not math.isfinite(r) or r < msg.range_min or r > max_r:
+                continue
+            a = yaw + msg.angle_min + i * msg.angle_increment
+            ox = sx + r * math.cos(a)
+            oy = sy + r * math.sin(a)
+
+            if self.is_known_robot(ox, oy):
+                continue
+
+            points.append((ox, oy, msg.angle_increment))
+
+        self.obstacles = points
+        self.obstacles_stamp = self.now_sec()
+
+    def is_known_robot(self, ox, oy):
+        """Czy punkt (ox, oy) leży na ciele któregoś znanego sąsiada?"""
+        limit = self.ROBOT_RADIUS + self.KNOWN_ROBOT_MARGIN
+        for data in self.neighbors.values():
+            if math.hypot(ox - data['x'], oy - data['y']) < limit:
+                return True
+        return False
+
+    def attractive_force(self, my_x, my_y, target_x, target_y, k_att):
+        f_x = k_att * (target_x - my_x)
+        f_y = k_att * (target_y - my_y)
+        mag = math.hypot(f_x, f_y)
+        if mag > self.F_ATT_MAX:                     
+            f_x *= self.F_ATT_MAX / mag
+            f_y *= self.F_ATT_MAX / mag
+        return f_x, f_y
+
+    def repulsion_from_robots(self, my_x, my_y, k_rep, safe_dist):
+        """Odpychanie od sąsiadów z roju (pozycje z heartbeat)."""
+        f_x = f_y = 0.0
+        for data in self.neighbors.values():
+            dx = my_x - data['x']
+            dy = my_y - data['y']
+            d = math.hypot(dx, dy)
+            if 0.01 < d < safe_dist:
+                strength = k_rep * (1.0 / d - 1.0 / safe_dist) / (d ** 2)
+                f_x += strength * dx / d
+                f_y += strength * dy / d
+        return f_x, f_y
+
+    def repulsion_from_lidar(self, my_x, my_y):
+        """Odpychanie od nieznanych przeszkód: każdy punkt lidaru daje wektor od przeszkody do robota."""
+        if self.obstacles_stamp is None or self.now_sec() - self.obstacles_stamp > self.SCAN_TIMEOUT:
+            return 0.0, 0.0
+
+        f_x = f_y = 0.0
+        for ox, oy, weight in self.obstacles:
+            dx = my_x - ox
+            dy = my_y - oy
+            d = math.hypot(dx, dy)
+            if d < 0.01:
+                continue
+            clearance = max(d - self.ROBOT_RADIUS, 0.02)  
+            if clearance >= self.OBS_INFLUENCE:
+                continue
+            strength = (self.K_OBS * weight
+                        * (1.0 / clearance - 1.0 / self.OBS_INFLUENCE) / (clearance ** 2))
+            f_x += strength * dx / d      
+            f_y += strength * dy / d
+
+        mag = math.hypot(f_x, f_y)
+        if mag > self.F_OBS_MAX:           
+            f_x *= self.F_OBS_MAX / mag
+            f_y *= self.F_OBS_MAX / mag
+        return f_x, f_y
+
     def calculate_apf_forces(self, target_x, target_y, k_att=1.0, k_rep=0.8, safe_dist=1.0):
         my_x = self.my_pose.position.x
         my_y = self.my_pose.position.y
 
-        f_x = k_att * (target_x - my_x)
-        f_y = k_att * (target_y - my_y)
+        fa_x, fa_y = self.attractive_force(my_x, my_y, target_x, target_y, k_att)
+        fr_x, fr_y = self.repulsion_from_robots(my_x, my_y, k_rep, safe_dist)
+        fo_x, fo_y = self.repulsion_from_lidar(my_x, my_y)
 
-        for data in self.neighbors.values():
-            dx_neigh = my_x - data['x']
-            dy_neigh = my_y - data['y']
-            dist_neigh = math.hypot(dx_neigh, dy_neigh)
-
-            if 0.01 < dist_neigh < safe_dist:
-                rep_strength = k_rep * (1.0 / dist_neigh - 1.0 / safe_dist) / (dist_neigh ** 2)
-                f_x += rep_strength * (dx_neigh / dist_neigh)
-                f_y += rep_strength * (dy_neigh / dist_neigh)
-
+        f_x = fa_x + fr_x + fo_x
+        f_y = fa_y + fr_y + fo_y
         f_mag = math.hypot(f_x, f_y)
+
+        if self.debug_forces:
+            self.get_logger().info(
+                f"|F_att|={math.hypot(fa_x, fa_y):.2f} |F_rob|={math.hypot(fr_x, fr_y):.2f} "
+                f"|F_lidar|={math.hypot(fo_x, fo_y):.2f} -> |F|={f_mag:.2f}  "
+                f"(punktów lidaru: {len(self.obstacles)})",
+                throttle_duration_sec=1.0)
 
         twist = Twist()
         if f_mag < self.F_DEADZONE:
