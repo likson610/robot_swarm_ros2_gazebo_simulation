@@ -23,18 +23,18 @@ class SwarmAgentNode(Node):
     MAX_OMEGA = 2.0        
     K_YAW = 2.0           
     F_DEADZONE = 0.05      
-
+ 
     ROBOT_RADIUS = 0.10        
-
+ 
     F_ATT_MAX = 1.0           
-
+ 
   
     LIDAR_MOUNT_X = 0.0        
     OBS_INFLUENCE = 0.5        
     K_OBS = 0.03               
     F_OBS_MAX = 3.0           
     KNOWN_ROBOT_MARGIN = 0.10  
-    SCAN_TIMEOUT = 0.5         
+    SCAN_TIMEOUT = 0.5          
 
     def __init__(self):
         super().__init__('swarm_agent')
