@@ -25,6 +25,8 @@ setup(
     entry_points={
         'console_scripts': [
             'swarm_agent.py = swarm_controller.swarm_agent:main',
+            'swarm_agent_with_min_oscylacje.py = swarm_controller.swarm_agent_with_min_oscylacje:main',
+            'swarm_agent_with_min_problimit.py = swarm_controller.swarm_agent_with_min_problimit:main',
         ],
     },
 )

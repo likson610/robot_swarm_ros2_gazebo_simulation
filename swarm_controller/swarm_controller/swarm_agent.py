@@ -19,22 +19,21 @@ LATCHED_QOS = QoSProfile(
 
 
 class SwarmAgentNode(Node):
-    MAX_SPEED = 0.4        
-    MAX_OMEGA = 2.0        
-    K_YAW = 2.0           
-    F_DEADZONE = 0.05      
- 
-    ROBOT_RADIUS = 0.10        
- 
-    F_ATT_MAX = 1.0           
- 
-  
-    LIDAR_MOUNT_X = 0.0        
-    OBS_INFLUENCE = 0.5        
-    K_OBS = 0.03               
-    F_OBS_MAX = 3.0           
-    KNOWN_ROBOT_MARGIN = 0.10  
-    SCAN_TIMEOUT = 0.5          
+    MAX_SPEED = 0.4
+    MAX_OMEGA = 2.0
+    K_YAW = 2.0
+    F_DEADZONE = 0.05
+
+    ROBOT_RADIUS = 0.10
+
+    F_ATT_MAX = 1.0
+
+    LIDAR_MOUNT_X = 0.0
+    OBS_INFLUENCE = 0.5
+    K_OBS = 0.03
+    F_OBS_MAX = 3.0
+    KNOWN_ROBOT_MARGIN = 0.10
+    SCAN_TIMEOUT = 0.5
 
     def __init__(self):
         super().__init__('swarm_agent')
@@ -48,29 +47,31 @@ class SwarmAgentNode(Node):
         self.get_logger().info(f"Agent roju #{self.robot_id} uruchomiony i gotowy!")
 
         self.neighbors = {}
-        self.my_pose = None          
+        self.my_pose = None
         self.dynamic_rank = 1
         self.global_target_x = 0.0
         self.global_target_y = 0.0
+        self.speed_scale = 1.0
+        self.distance_scale = 1.0
 
         self.obstacles = []
         self.obstacles_stamp = None
 
         self.create_subscription(String, '/swarm_command', self.command_callback, LATCHED_QOS)
         self.create_subscription(Point, '/swarm_target', self.target_callback, LATCHED_QOS)
+        self.create_subscription(String, '/swarm_param', self.param_callback, LATCHED_QOS)
         self.create_subscription(Odometry, 'odom', self.odom_callback, 10)
         self.create_subscription(LaserScan, 'scan', self.scan_callback, qos_profile_sensor_data)
         self.cmd_pub = self.create_publisher(Twist, 'cmd_vel', 10)
 
         self.heartbeat_pub = self.create_publisher(PoseStamped, '/swarm_heartbeat', 10)
         self.create_subscription(PoseStamped, '/swarm_heartbeat', self.heartbeat_callback, 10)
-        self.hb_timer = self.create_timer(0.1, self.heartbeat_loop)   
+        self.hb_timer = self.create_timer(0.1, self.heartbeat_loop)
 
         self.timer = self.create_timer(0.05, self.control_loop)
         self.watchdog_timer = self.create_timer(1.0, self.watchdog_loop)
 
     def now_sec(self):
-        """Czas węzła (z use_sim_time = czas symulacji), nie czas ścienny."""
         return self.get_clock().now().nanoseconds * 1e-9
 
     def target_callback(self, msg):
@@ -81,6 +82,21 @@ class SwarmAgentNode(Node):
         if self.current_state != msg.data:
             self.current_state = msg.data
             self.get_logger().info(f"Rój zmienia stan na: {self.current_state}")
+
+    def param_callback(self, msg):
+        if ':' not in msg.data:
+            return
+        name, raw_val = msg.data.split(':', 1)
+        try:
+            val = float(raw_val)
+        except ValueError:
+            return
+        if name == 'predkosc':
+            self.speed_scale = max(0.1, min(1.0, val / 100.0))
+            self.get_logger().info(f"Zmiana predkosci na {int(self.speed_scale * 100)}%")
+        elif name == 'dystans':
+            self.distance_scale = 0.6 + 1.4 * max(0.0, min(1.0, val / 100.0))
+            self.get_logger().info(f"Zmiana skali dystansu na {self.distance_scale:.2f}")
 
     def odom_callback(self, msg):
         self.my_pose = msg.pose.pose
@@ -131,15 +147,15 @@ class SwarmAgentNode(Node):
 
         twist = Twist()
 
-        k_a = 1.0   
-        k_r = 0.8   
-        s_d = 0.4  
+        k_a = 1.0
+        k_r = 0.8
+        s_d = 0.4 * self.distance_scale
 
         if self.current_state == "STOP":
-            pass  
+            pass
 
         elif self.current_state == "KOLUMNA":
-            spacing = 0.7
+            spacing = 0.7 * self.distance_scale
             offset_x = (self.dynamic_rank - 1) * spacing
 
             my_target_x = self.global_target_x - offset_x
@@ -149,8 +165,8 @@ class SwarmAgentNode(Node):
                                               k_att=k_a, k_rep=k_r, safe_dist=s_d)
 
         elif self.current_state == "PARY":
-            spacing_x = 1.5
-            spacing_y = 1.5
+            spacing_x = 1.5 * self.distance_scale
+            spacing_y = 1.5 * self.distance_scale
 
             row = (self.dynamic_rank - 1) // 2
             col = (self.dynamic_rank - 1) % 2
@@ -164,15 +180,64 @@ class SwarmAgentNode(Node):
             twist = self.calculate_apf_forces(my_target_x, my_target_y,
                                               k_att=k_a, k_rep=k_r, safe_dist=s_d)
 
+        elif self.current_state == "KOLO":
+            total_robots = len(self.neighbors) + 1
+            radius = 1.2 * self.distance_scale
+            base_angle = 2.0 * math.pi * (self.dynamic_rank - 1) / total_robots
+            angle = base_angle + 0.25 * self.speed_scale * self.now_sec()
+
+            my_target_x = self.global_target_x + radius * math.cos(angle)
+            my_target_y = self.global_target_y + radius * math.sin(angle)
+
+            twist = self.calculate_apf_forces(my_target_x, my_target_y,
+                                              k_att=k_a, k_rep=k_r, safe_dist=s_d)
+
+        elif self.current_state == "SCALANIE":
+            sum_x = self.my_pose.position.x
+            sum_y = self.my_pose.position.y
+            for data in self.neighbors.values():
+                sum_x += data['x']
+                sum_y += data['y']
+            count = len(self.neighbors) + 1
+            center_x = sum_x / count
+            center_y = sum_y / count
+
+            twist = self.calculate_apf_forces(center_x, center_y,
+                                              k_att=k_a, k_rep=k_r, safe_dist=s_d)
+
+        elif self.current_state == "FOLLOW":
+            if self.dynamic_rank == 1:
+                my_target_x = self.global_target_x
+                my_target_y = self.global_target_y
+            else:
+                active_ids = sorted(list(self.neighbors.keys()) + [self.robot_id])
+                leader_id = active_ids[self.dynamic_rank - 2]
+                leader = self.neighbors.get(leader_id)
+                if leader is None:
+                    my_target_x = self.global_target_x
+                    my_target_y = self.global_target_y
+                else:
+                    follow_dist = 0.6 * self.distance_scale
+                    dx = self.my_pose.position.x - leader['x']
+                    dy = self.my_pose.position.y - leader['y']
+                    dist = math.hypot(dx, dy)
+                    if dist > 0.01:
+                        my_target_x = leader['x'] + (dx / dist) * follow_dist
+                        my_target_y = leader['y'] + (dy / dist) * follow_dist
+                    else:
+                        my_target_x = leader['x']
+                        my_target_y = leader['y']
+
+            twist = self.calculate_apf_forces(my_target_x, my_target_y,
+                                              k_att=k_a, k_rep=k_r, safe_dist=s_d)
+
         elif self.current_state == "ROZPROSZENIE":
-            # brak celu: tylko odpychanie od sąsiadów (k_att = 0)
             twist = self.calculate_apf_forces(0.0, 0.0,
-                                              k_att=0.0, k_rep=2.0, safe_dist=3.0)
+                                              k_att=0.0, k_rep=2.0, safe_dist=3.0 * self.distance_scale)
 
         self.cmd_pub.publish(twist)
 
     def scan_callback(self, msg):
-        """Zamienia skan na punkty przeszkód w układzie świata, z pominięciem znanych robotów."""
         if self.my_pose is None:
             return
 
@@ -180,7 +245,6 @@ class SwarmAgentNode(Node):
         sx = self.my_pose.position.x + self.LIDAR_MOUNT_X * math.cos(yaw)
         sy = self.my_pose.position.y + self.LIDAR_MOUNT_X * math.sin(yaw)
 
-        # dalej niż zasięg wpływu nie ma sensu liczyć
         max_r = min(msg.range_max, self.OBS_INFLUENCE + self.ROBOT_RADIUS + 0.5)
 
         points = []
@@ -200,7 +264,6 @@ class SwarmAgentNode(Node):
         self.obstacles_stamp = self.now_sec()
 
     def is_known_robot(self, ox, oy):
-        """Czy punkt (ox, oy) leży na ciele któregoś znanego sąsiada?"""
         limit = self.ROBOT_RADIUS + self.KNOWN_ROBOT_MARGIN
         for data in self.neighbors.values():
             if math.hypot(ox - data['x'], oy - data['y']) < limit:
@@ -211,13 +274,12 @@ class SwarmAgentNode(Node):
         f_x = k_att * (target_x - my_x)
         f_y = k_att * (target_y - my_y)
         mag = math.hypot(f_x, f_y)
-        if mag > self.F_ATT_MAX:                     
+        if mag > self.F_ATT_MAX:
             f_x *= self.F_ATT_MAX / mag
             f_y *= self.F_ATT_MAX / mag
         return f_x, f_y
 
     def repulsion_from_robots(self, my_x, my_y, k_rep, safe_dist):
-        """Odpychanie od sąsiadów z roju (pozycje z heartbeat)."""
         f_x = f_y = 0.0
         for data in self.neighbors.values():
             dx = my_x - data['x']
@@ -230,7 +292,6 @@ class SwarmAgentNode(Node):
         return f_x, f_y
 
     def repulsion_from_lidar(self, my_x, my_y):
-        """Odpychanie od nieznanych przeszkód: każdy punkt lidaru daje wektor od przeszkody do robota."""
         if self.obstacles_stamp is None or self.now_sec() - self.obstacles_stamp > self.SCAN_TIMEOUT:
             return 0.0, 0.0
 
@@ -241,16 +302,16 @@ class SwarmAgentNode(Node):
             d = math.hypot(dx, dy)
             if d < 0.01:
                 continue
-            clearance = max(d - self.ROBOT_RADIUS, 0.02)  
+            clearance = max(d - self.ROBOT_RADIUS, 0.02)
             if clearance >= self.OBS_INFLUENCE:
                 continue
             strength = (self.K_OBS * weight
                         * (1.0 / clearance - 1.0 / self.OBS_INFLUENCE) / (clearance ** 2))
-            f_x += strength * dx / d      
+            f_x += strength * dx / d
             f_y += strength * dy / d
 
         mag = math.hypot(f_x, f_y)
-        if mag > self.F_OBS_MAX:           
+        if mag > self.F_OBS_MAX:
             f_x *= self.F_OBS_MAX / mag
             f_y *= self.F_OBS_MAX / mag
         return f_x, f_y
@@ -283,7 +344,8 @@ class SwarmAgentNode(Node):
         angle_diff = math.atan2(math.sin(target_angle - current_yaw),
                                 math.cos(target_angle - current_yaw))
 
-        twist.linear.x = min(self.MAX_SPEED, f_mag * max(0.0, math.cos(angle_diff)))
+        max_speed = self.MAX_SPEED * self.speed_scale
+        twist.linear.x = min(max_speed, f_mag * max(0.0, math.cos(angle_diff)))
         twist.angular.z = max(-self.MAX_OMEGA, min(self.MAX_OMEGA, self.K_YAW * angle_diff))
         return twist
 
@@ -294,7 +356,6 @@ class SwarmAgentNode(Node):
         return math.atan2(siny_cosp, cosy_cosp)
 
     def stop_robot(self):
-        """VelocityControl pamięta ostatnią komendę, więc przy zamknięciu zatrzymujemy robota."""
         try:
             self.cmd_pub.publish(Twist())
             time.sleep(0.1)

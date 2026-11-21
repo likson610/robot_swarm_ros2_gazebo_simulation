@@ -14,7 +14,7 @@ from nav_msgs.msg import Odometry
 
 
 ROBOT_NAMES = ["robo1", "robo2", "robo3", "robo4"]
-COMMANDS = ["STOP", "KOLUMNA", "PARY", "ROZPROSZENIE"]
+COMMANDS = ["STOP", "KOLUMNA", "PARY", "ROZPROSZENIE", "SCALANIE"]
 COMMANDS_WITH_TARGET = {"KOLUMNA", "PARY"}
 DEFAULT_X = "3.0"
 DEFAULT_Y = "0.0"
@@ -24,6 +24,7 @@ LATCHED_QOS = QoSProfile(
     reliability=ReliabilityPolicy.RELIABLE,
     durability=DurabilityPolicy.TRANSIENT_LOCAL,
 )
+
 
 class SwarmGuiNode(Node):
     def __init__(self):
@@ -93,16 +94,19 @@ class SwarmGui:
         cmd_box.grid(row=1, column=0, sticky="ew", pady=(10, 0))
 
         for i, cmd in enumerate(COMMANDS):
-            ttk.Button(cmd_box, text=cmd, width=14,
-                       command=lambda c=cmd: self.on_command(c))\
-                .grid(row=i // 2, column=i % 2, padx=3, pady=3)
+            btn = ttk.Button(cmd_box, text=cmd, width=14,
+                             command=lambda c=cmd: self.on_command(c))
+            if i == len(COMMANDS) - 1 and len(COMMANDS) % 2 == 1:
+                btn.grid(row=i // 2, column=0, columnspan=2, sticky="ew", padx=3, pady=3)
+            else:
+                btn.grid(row=i // 2, column=i % 2, padx=3, pady=3)
 
         self.with_target_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             cmd_box,
             text="Przy KOLUMNA / PARY wyślij też cel z pól X, Y",
             variable=self.with_target_var,
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=(len(COMMANDS) + 1) // 2, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         status_box = ttk.LabelFrame(main, text="Status", padding=8)
         status_box.grid(row=2, column=0, sticky="ew", pady=(10, 0))
@@ -130,7 +134,6 @@ class SwarmGui:
         self.refresh_positions()
 
     def read_target(self):
-        """Zwraca (x, y) albo None (z komunikatem błędu). Akceptuje przecinek."""
         try:
             x = float(self.x_var.get().replace(",", ".").strip())
             y = float(self.y_var.get().replace(",", ".").strip())
@@ -151,7 +154,7 @@ class SwarmGui:
         if command in COMMANDS_WITH_TARGET and self.with_target_var.get():
             target = self.read_target()
             if target is None:
-                return          
+                return
             self.node.send_target(*target)
             self.last_target_var.set(f"Ostatni cel: x = {target[0]:.2f}, y = {target[1]:.2f}")
 
