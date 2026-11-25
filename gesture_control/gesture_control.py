@@ -370,19 +370,30 @@ class HandDetector:
 
     def __init__(self, model_path="hand_landmarker.task"):
         base_options = mp_python.BaseOptions(model_asset_path=model_path)
+        # Tryb VIDEO wlacza sledzenie dloni miedzy klatkami: detektor dloni (BlazePalm)
+        # uruchamiany jest tylko dla pierwszej klatki lub po utracie dloni, a w pozostalych
+        # klatkach obszar dloni wyznaczany jest z punktow z poprzedniej klatki.
         options = vision.HandLandmarkerOptions(
             base_options=base_options,
+            running_mode=vision.RunningMode.VIDEO,
             num_hands=1,
             min_hand_detection_confidence=0.5,
             min_hand_presence_confidence=0.5,
             min_tracking_confidence=0.5,
         )
         self.detector = vision.HandLandmarker.create_from_options(options)
+        self._last_timestamp_ms = -1
+
+    def _next_timestamp_ms(self):
+        # W trybie VIDEO znaczniki czasu musza byc scisle rosnace.
+        now_ms = int(time.monotonic() * 1000)
+        self._last_timestamp_ms = max(now_ms, self._last_timestamp_ms + 1)
+        return self._last_timestamp_ms
 
     def process_and_count(self, img):
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
-        detection_result = self.detector.detect(mp_image)
+        detection_result = self.detector.detect_for_video(mp_image, self._next_timestamp_ms())
 
         data = {"total": 0, "slider": 0.0}
 
