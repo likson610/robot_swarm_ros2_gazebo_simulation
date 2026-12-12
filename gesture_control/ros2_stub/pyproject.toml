@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ros2-stub-local"
+version = "0.1.0"
+description = "Zastepcze rclpy/std_msgs/geometry_msgs do lokalnych testow bez ROS 2 (nic nie jest przesylane)."
+requires-python = ">=3.8"
+
+[tool.setuptools]
+packages = ["rclpy", "std_msgs", "geometry_msgs"]
